@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MBV Video AI</title>
+<style>
+:root{--bg:#0e1320;--panel:#171e30;--line:#2a3550;--tx:#e8ecf5;--mut:#8f9bb8;--ac:#4cc9a0;--warn:#ffb84d;--bad:#ff6b6b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.5 -apple-system,system-ui,Segoe UI,Roboto,sans-serif;padding:16px;max-width:760px;margin:0 auto}
+h1{font-size:26px;margin:8px 0 4px}
+p.sub{color:var(--mut);margin:0 0 16px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:14px}
+h2{font-size:17px;margin:0 0 10px}
+label{display:block;color:var(--mut);font-size:14px;margin:10px 0 4px}
+textarea,input{width:100%;background:#0b101c;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:10px;font:16px/1.4 inherit}
+textarea{min-height:110px;resize:vertical}
+textarea.code{font:13px/1.4 ui-monospace,Menlo,monospace;min-height:180px}
+button{background:var(--ac);color:#06241a;border:0;border-radius:8px;padding:11px 14px;font:600 15px inherit;margin:10px 8px 0 0}
+button.alt{background:transparent;color:var(--tx);border:1px solid var(--line)}
+button:disabled{opacity:.5}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--warn);outline-offset:2px}
+.scene{border-top:1px solid var(--line);padding:10px 0}
+.scene:first-child{border-top:0}
+.st{font-size:13px;color:var(--mut)}
+.st.ok{color:var(--ac)}.st.bad{color:var(--bad)}.st.run{color:var(--warn)}
+video{width:100%;border-radius:8px;margin-top:8px;background:#000}
+pre#log{white-space:pre-wrap;word-break:break-word;font:12px/1.4 ui-monospace,Menlo,monospace;color:var(--mut);max-height:260px;overflow:auto;margin:0}
+a{color:var(--ac)}
+</style>
+</head>
+<body>
+<h1>MBV Video AI</h1>
+<p class="sub">Идея → сцены → клипы. Если на одном сервисе лимит, сайт сам берёт следующий.</p>
+
+<section>
+  <h2>1. Идея и стиль</h2>
+  <label for="idea">Идея серии</label>
+  <textarea id="idea" placeholder="Школьник находит в рюкзаке портал в аниме-мир"></textarea>
+  <label for="style">Единый стиль (добавляется к каждой сцене)</label>
+  <input id="style" value="anime style, vibrant colors, smooth motion, same main character">
+  <label for="count">Сколько сцен придумать</label>
+  <input id="count" type="number" value="6" min="1" max="40">
+  <button id="gen">Придумать сцены ИИ</button>
+</section>
+
+<section>
+  <h2>2. Сцены (одна строка = один клип)</h2>
+  <textarea id="scenes" placeholder="Можно написать свои сцены руками, по одной на строку"></textarea>
+  <button id="run">Запустить</button>
+  <button id="stop" class="alt">Стоп</button>
+  <div id="list"></div>
+</section>
+
+<section>
+  <h2>3. Сервисы (по порядку)</h2>
+  <label for="token">Hugging Face токен (необязательно, даёт больше лимита)</label>
+  <input id="token" type="password" placeholder="hf_...">
+  <label for="prov">Список сервисов (JSON). Подставляется {prompt} и {seed}</label>
+  <textarea id="prov" class="code" spellcheck="false"></textarea>
+  <button id="save" class="alt">Сохранить</button>
+  <button id="api" class="alt">Показать API сервисов</button>
+</section>
+
+<section>
+  <h2>Лог</h2>
+  <pre id="log">Пока пусто.</pre>
+</section>
+
+<script type="module">
+import {Client} from "https://cdn.jsdelivr.net/npm/@gradio/client@1.7.0/dist/index.min.js";
+
+const $ = id => document.getElementById(id);
+const COOLDOWN = 30 * 60 * 1000;
+
+// Образцы. Названия Space и api_name могут быть устаревшими:
+// проверь кнопкой «Показать API сервисов» и поправь список ниже.
+const DEFAULT_PROVIDERS = [
+  {name: "LTX Video", space: "Lightricks/LTX-Video-Distilled", api_name: "/text_to_video", params: ["{prompt}"]},
+  {name: "Wan 2.1", space: "Wan-AI/Wan2.1", api_name: "/predict", params: ["{prompt}"]},
+  {name: "CogVideoX", space: "THUDM/CogVideoX-5B-Space", api_name: "/generate", params: ["{prompt}"]}
+];
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} }
+};
+
+let providers = [];
+let scenes = [];
+let stopFlag = false;
+const clients = {};
+const cool = {};
+
+function log(t) {
+  const el = $("log");
+  el.textContent = (el.textContent === "Пока пусто." ? "" : el.textContent + "\n") + t;
+  el.scrollTop = el.scrollHeight;
+}
+
+function loadSettings() {
+  $("token").value = store.get("hf_token", "");
+  $("prov").value = store.get("providers", JSON.stringify(DEFAULT_PROVIDERS, null, 2));
+  $("idea").value = store.get("idea", "");
+  $("style").value = store.get("style", $("style").value);
+  $("scenes").value = store.get("scenes_text", "");
+  parseProviders();
+}
+
+function parseProviders() {
+  try {
+    providers = JSON.parse($("prov").value);
+    return true;
+  } catch (e) {
+    log("Ошибка в JSON сервисов: " + e.message);
+    return false;
+  }
+}
+
+function saveAll() {
+  store.set("hf_token", $("token").value.trim());
+  store.set("providers", $("prov").value);
+  store.set("idea", $("idea").value);
+  store.set("style", $("style").value);
+  store.set("scenes_text", $("scenes").value);
+}
+
+async function getClient(p) {
+  if (clients[p.space]) return clients[p.space];
+  const tok = $("token").value.trim();
+  const c = await Client.connect(p.space, tok ? {hf_token: tok} : {});
+  clients[p.space] = c;
+  return c;
+}
+
+function findUrl(x) {
+  if (!x) return null;
+  if (typeof x === "string") return /^https?:/.test(x) ? x : null;
+  if (x.url) return x.url;
+  if (Array.isArray(x)) { for (const i of x) { const u = findUrl(i); if (u) return u; } return null; }
+  if (typeof x === "object") { for (const k in x) { const u = findUrl(x[k]); if (u) return u; } }
+  return null;
+}
+
+async function callProvider(p, prompt) {
+  const c = await getClient(p);
+  const seed = Math.floor(Math.random() * 1e6);
+  const params = (p.params || []).map(v => v === "{prompt}" ? prompt : v === "{seed}" ? seed : v);
+  const res = await c.predict(p.api_name, params);
+  const url = findUrl(res && res.data);
+  if (!url) throw new Error("в ответе нет ссылки на видео");
+  return url;
+}
+
+function render() {
+  $("list").innerHTML = scenes.map((s, i) => `
+    <div class="scene">
+      <div>${i + 1}. ${s.text.replace(/</g, "&lt;")}</div>
+      <div class="st ${s.cls || ""}">${s.status}</div>
+      ${s.url ? `<video src="${s.url}" controls playsinline></video><div><a href="${s.url}" target="_blank" rel="noopener">Скачать</a></div>` : ""}
+    </div>`).join("");
+}
+
+async function runAll() {
+  if (!parseProviders()) return;
+  saveAll();
+  const lines = $("scenes").value.split("\n").map(x => x.trim()).filter(Boolean);
+  if (!lines.length) { log("Нет сцен. Напиши их или нажми «Придумать сцены ИИ»."); return; }
+  // Сохраняем уже готовые клипы, если текст сцены не менялся
+  scenes = lines.map(t => scenes.find(s => s.text === t && s.url) || {text: t, status: "в очереди"});
+  stopFlag = false;
+  $("run").disabled = true;
+  render();
+
+  const style = $("style").value.trim();
+  for (const s of scenes) {
+    if (stopFlag) break;
+    if (s.url) continue;
+    const prompt = style ? `${style}. ${s.text}` : s.text;
+    let done = false;
+    for (const p of providers) {
+      if (stopFlag) break;
+      if (cool[p.name] && cool[p.name] > Date.now()) continue;
+      s.status = "делаю через " + p.name + "…"; s.cls = "run"; render();
+      try {
+        s.url = await callProvider(p, prompt);
+        s.status = "готово (" + p.name + ")"; s.cls = "ok";
+        log("OK: " + p.name);
+        done = true;
+        break;
+      } catch (e) {
+        const msg = (e && (e.message || e.detail || JSON.stringify(e))) || "ошибка";
+        log(p.name + ": " + msg + " → пауза 30 мин, беру следующий");
+        cool[p.name] = Date.now() + COOLDOWN;
+        delete clients[p.space];
+      }
+    }
+    if (!done) {
+      s.status = stopFlag ? "остановлено" : "все сервисы заняты, нажми «Запустить» позже"; s.cls = "bad";
+      render();
+      break;
+    }
+    render();
+  }
+  $("run").disabled = false;
+  log("Готово клипов: " + scenes.filter(s => s.url).length + " из " + scenes.length);
+}
+
+async function genScenes() {
+  const idea = $("idea").value.trim();
+  if (!idea) { log("Сначала напиши идею."); return; }
+  saveAll();
+  $("gen").disabled = true;
+  log("Придумываю сцены…");
+  const n = Math.max(1, Math.min(40, +$("count").value || 6));
+  try {
+    const r = await fetch("https://text.pollinations.ai/", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({
+        model: "openai",
+        messages: [
+          {role: "system", content: `You write shot lists for an AI video generator. Output exactly ${n} lines, one per scene, each a vivid 1-sentence description of a single 4-second shot in English. No numbering, no extra text.`},
+          {role: "user", content: idea}
+        ]
+      })
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const text = await r.text();
+    const lines = text.split("\n").map(x => x.replace(/^\s*[\d\-\.\)\*]+\s*/, "").trim()).filter(Boolean);
+    $("scenes").value = lines.join("\n");
+    saveAll();
+    log("Сцен придумано: " + lines.length);
+  } catch (e) {
+    log("Не вышло придумать сцены: " + e.message + ". Напиши сцены руками.");
+  }
+  $("gen").disabled = false;
+}
+
+async function showApi() {
+  if (!parseProviders()) return;
+  for (const p of providers) {
+    try {
+      const c = await getClient(p);
+      const info = await c.view_api();
+      log("=== " + p.name + " (" + p.space + ") ===\n" + JSON.stringify(info, null, 1).slice(0, 1800));
+    } catch (e) {
+      log(p.name + ": не открылся (" + (e.message || "ошибка") + ")");
+    }
+  }
+}
+
+$("gen").onclick = genScenes;
+$("run").onclick = runAll;
+$("stop").onclick = () => { stopFlag = true; };
+$("save").onclick = () => { if (parseProviders()) { saveAll(); log("Сохранено."); } };
+$("api").onclick = showApi;
+loadSettings();
+</script>
+</body>
+</html>
